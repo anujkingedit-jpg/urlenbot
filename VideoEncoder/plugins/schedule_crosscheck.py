@@ -28,7 +28,10 @@ from difflib import SequenceMatcher
 DEADTOONS_URL = "https://deadtoons.sbs/schedule"
 MAX_B_ONLY = 8
 
-_EP_LINE = re.compile(r"^S\s*(\d{1,2})\s*[·•|:\-–.]\s*(?:Episodes?|Ep\.?)\s*(\d+)(?:\s*[-–&,]\s*(\d+))?\s*$", re.IGNORECASE)
+# "S4 · Episode 16" ya "S4 · Episode 16 · Hindi-Eng-Jap" (peeche language tag bhi ho sakta hai)
+_EP_LINE = re.compile(r"^S\s*(\d{1,2})\s*[·•|:\-–.]\s*(?:Episodes?|Ep\.?)\s*(\d+)(?:\s*[-–&,]\s*(\d+))?(?:\s*[·•|]\s*(.+))?\s*$",
+                      re.IGNORECASE)
+_UPCOMING_MARK = re.compile(r"^\s*upcoming\b", re.IGNORECASE)
 _TIME_LINE = re.compile(r"^(\d{1,2}:\d{2})\s*([AP]M)$", re.IGNORECASE)
 _START_MARK = re.compile(r"release schedule", re.IGNORECASE)
 _END_MARK = re.compile(r"follow on social media|trending now", re.IGNORECASE)
@@ -57,7 +60,8 @@ def parse_deadtoons(body: str) -> list:
             start = i + 1
             break
     for i in range(start, len(lines)):
-        if _END_MARK.search(lines[i]):
+        # FIX: "Upcoming" section (aane wale dino ke anime/series, jaise Dark S2 Sun Dec 20) AAJ ka schedule nahi hai
+        if _END_MARK.search(lines[i]) or _UPCOMING_MARK.match(lines[i]):
             end = i
             break
     seg = lines[start:end]
@@ -91,6 +95,7 @@ def parse_deadtoons(body: str) -> list:
             "ep_end": int(m.group(3)) if m.group(3) else None,
             "time": tm,
             "truncated": truncated,
+            "tag": (m.group(4) or "").strip(),          # jaise "Hindi-Eng-Jap"
         })
     # duplicate hatao
     seen, uniq = set(), []
@@ -160,6 +165,11 @@ def same_title(a_title: str, b_title: str, b_truncated: bool, score_fn=None) -> 
         return True
     if b_truncated and len(kb) >= 8 and ka.startswith(kb):
         return True
+    # ek naam doosre ka shuruaati hissa ho (A: "Classroom of the Elite 4th Season: Second Year, First Semester",
+    # B: "Classroom of the Elite") — chhota naam kam se kam 10 akshar ka ho taaki 'Dark' jaise chhote naam na milein
+    short, long_ = (ka, kb) if len(ka) <= len(kb) else (kb, ka)
+    if len(short) >= 10 and long_.startswith(short):
+        return True
     if score_fn is not None:
         try:
             if score_fn(a_title, b_title) >= 0.88:
@@ -176,7 +186,7 @@ def _mk_item(b: dict, today) -> dict:
             "raw": "[deadtoons]", "src": "B"}
 
 
-def merge_items(a_all: list, a_items: list, b_items: list, today, score_fn=None) -> tuple:
+def merge_items(a_all: list, a_items: list, b_items: list, today, score_fn=None, valid_b_only: dict = None) -> tuple:
     """
     a_all   : A ke saare parsed cards (sab language, complete bhi) — sirf matching ke liye
     a_items : A ka filtered (Hindi, non-complete, aaj) list — post ka base
@@ -214,6 +224,9 @@ def merge_items(a_all: list, a_items: list, b_items: list, today, score_fn=None)
                 report["skipped_b"].append((b["title"], why))
             continue
         # B-only
+        if valid_b_only is not None and not valid_b_only.get(b["title"], False):
+            report["skipped_b"].append((b["title"], "anime nahi / AniList pe nahi mila"))
+            continue
         if b.get("truncated"):                       # poora naam nahi pata — adhoora naam channel mein nahi daalna
             report["skipped_b"].append((b["title"], "naam kata hua"))
             continue
@@ -250,3 +263,39 @@ def report_text(rep: dict) -> str:
     for t, why in rep["skipped_b"][:5]:
         lines.append(f"🚫 B se nahi liya: {t} ({why})")
     return "\n".join(lines)
+
+
+def b_only_titles(a_all: list, b_items: list, score_fn=None) -> list:
+    """B ke wo titles jo A ke aaj ke kisi bhi card se match nahi karte (= merge mein 'sirf B' wale)."""
+    out = []
+    for b in b_items or []:
+        if not any(same_title(a["title"], b["title"], b.get("truncated", False), score_fn) for a in a_all):
+            out.append(b["title"])
+    return out
+
+
+async def validate_anime_titles(titles: list) -> dict:
+    """
+    FIX: deadtoons pe non-anime series (jaise 'Dark', Netflix ka German show) bhi aati hain — wo Hindi ANIME
+    schedule mein nahi jaani chahiye. Sirf wahi title 'anime' maana jaata hai jo AniList (type: ANIME) pe
+    LAGBHAG-SAME naam se mile. AniList na chale / shaq ho => False (schedule mein nahi daalenge).
+    """
+    out = {}
+    if not titles:
+        return out
+    try:
+        from ..utils import anime_api as _api
+    except Exception:
+        return {t: False for t in titles}
+    for t in titles:
+        ok = False
+        try:
+            media = await _api._anilist_search(t)
+            if media:
+                score = _api._title_match_score(t, media)
+                fmt = (media.get("format") or "").upper()
+                ok = score >= 0.92 and fmt not in ("MUSIC", "MANGA", "NOVEL", "ONE_SHOT")
+        except Exception:
+            ok = False
+        out[t] = ok
+    return out

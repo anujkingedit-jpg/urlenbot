@@ -1162,6 +1162,11 @@ async def _episode_quality_poller_impl(
                     pass
                 if stats is not None:
                     stats["uploaded"] = stats.get("uploaded", 0) + 1
+                try:                                   # daily limit counter (/daily_limit)
+                    from . import upload_controls as _uctl
+                    await _uctl.add_uploaded(1)
+                except Exception:
+                    pass
             if success and sent_msg and quality in ("360p", "480p"):
                 is_first_ep = (start_ep is not None and episode_num == start_ep)
                 already_sent = (update_post_sent is not None and update_post_sent[0])
@@ -2483,6 +2488,18 @@ async def _handle_channel_post_impl(client: Client, message: Message, edited: bo
         _jb0.meta["post_key"] = _pk
         _jb0.meta["all_ok"] = False
 
+    # ⏳ /upload_delay — post aate hi nahi, configured minute baad upload shuru
+    try:
+        from . import upload_controls as _uctl
+        if _jb0 is not None:
+            _jb0.meta["phase"] = "delay"
+        await _uctl.apply_delay(client, f"{anime_name} Ep {start_ep}" + (f"-{end_ep}" if end_ep != start_ep else ""),
+                                _notify_owner)
+    except asyncio.CancelledError:
+        raise
+    except Exception as _de:
+        LOGGER.warning(f"[AutoMonitor] upload-delay error (ignore): {_de!r}")
+
     # NOTE: Auto-monitor upload pe QUOTA nahi lagta (quota sirf manual uploads ke liye hai).
 
     # Shared flag — pehle episode ke 360p pe True hoga, baaki skip karenge
@@ -2516,6 +2533,15 @@ async def _handle_channel_post_impl(client: Client, message: Message, edited: bo
                 consume_episode_cancel(anime_name, ep_num)
                 await message.reply(f"⏭️ **Skipped** — Ep `{ep_num}` (cancel request).")
                 continue
+
+            # 🚦 /daily_limit — aaj ki limit poori ho to kal tak ruko
+            try:
+                from . import upload_controls as _uctl
+                await _uctl.wait_daily_slot(client, f"{anime_name} Ep {ep_num}", _notify_owner)
+            except asyncio.CancelledError:
+                raise
+            except Exception as _le:
+                LOGGER.warning(f"[AutoMonitor] daily-limit check error (ignore): {_le!r}")
 
             # ── Channel check (download se PEHLE): season pata ho to dekho ye episode pehle se hai? ──
             if season_hint:

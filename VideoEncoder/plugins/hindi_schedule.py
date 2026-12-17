@@ -49,7 +49,7 @@ from pyrogram.types import (
 from .. import LOGGER, owner, sudo_users
 from ..utils.database.access_db import db
 
-SCHEDULE_URL = "https://hindianimeszone.com/schedule.html"
+SCHEDULE_URL = os.getenv("HS_SCHEDULE_URL", "https://hindianimeszone.com/schedule/")
 IST = timezone(timedelta(hours=5, minutes=30))
 DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 DAY_FULL = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -57,7 +57,22 @@ DEFAULT_TIME = "08:00"
 CATCHUP_MIN = 180          # bot restart ho gaya ho to post-time ke itne minute tak late post kar do
 RETRY_GAP_MIN = 20         # fail hone par dobara try karne se pehle gap
 MAX_MSG_LEN = 3800
-RECHECK_HOURS = float(os.getenv("HS_RECHECK_HOURS", "3"))     # post ke itne ghante baad dobara check (0 = band)
+# post ke itne ghante baad dobara check — comma se kai: "3,6" = 3 ghante aur 6 ghante baad (site der se update hoti hai).
+# 0 = band.
+def _parse_offsets(v: str) -> list:
+    out = []
+    for x in str(v or "").replace(" ", "").split(","):
+        try:
+            f = float(x)
+            if f > 0:
+                out.append(f)
+        except ValueError:
+            pass
+    return sorted(set(out))
+
+
+RECHECK_OFFSETS = _parse_offsets(os.getenv("HS_RECHECK_HOURS", "3,6"))
+RECHECK_HOURS = RECHECK_OFFSETS[0] if RECHECK_OFFSETS else 0.0
 RECHECK_RETRY_MIN = 30                                         # recheck fail ho to itne minute baad phir (max 3 baar)
 CROSSCHECK = os.getenv("HS_CROSSCHECK", "1") != "0"            # deadtoons.sbs se double-check
 
@@ -137,11 +152,21 @@ def should_post(now: datetime, cfg: dict) -> bool:
 # ───────────────────────── scraping (Selenium) ─────────────────────────
 _JS_CLICK_DAY = """
 const label = arguments[0];
-const c = [...document.querySelectorAll('button,a,div,span,li')].filter(e =>
-  e.children.length <= 2 && e.innerText && e.innerText.trim() === label && e.offsetParent !== null);
+const vis = e => e.offsetParent !== null;
+// purana layout: tab ka text bilkul "Mon"/"Tue"...
+let c = [...document.querySelectorAll('button,a,div,span,li')].filter(e =>
+  e.children.length <= 2 && e.innerText && e.innerText.trim() === label && vis(e));
+// naya layout: tab ka text "Wed\n16 Dec\n2 releases" — din ke naam se shuru + 'release' likha ho
+if (!c.length) {
+  c = [...document.querySelectorAll('button,a,li,div')].filter(e => {
+    const t = (e.innerText || '').trim();
+    return vis(e) && t.length < 60 && new RegExp('^' + label + '\\b', 'i').test(t) && /release/i.test(t);
+  });
+  c.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);   # sabse chhota (andar wala) element
+}
 if (!c.length) return false;
 c[0].click(); return true;
-"""
+""".replace("#", "//")
 
 _JS_SCROLL = """
 window.scrollTo(0, document.body.scrollHeight);
@@ -193,6 +218,74 @@ def _card_key(card: str) -> str:
     return card[:40]
 
 
+# ── NAYA layout (hindianimeszone.com/schedule/): har entry:  "7:05 PM IST" / "S2 · Episode 8" / Title /
+#    "Hindi · English · Japanese" / "Wednesday" | "Every day" / "View episodes" / countdown / "Notify me" ──
+_TIME_HDR = re.compile(r"^(\d{1,2}:\d{2})\s*([AP]M)(?:\s*IST)?$", re.IGNORECASE)
+_EP2 = re.compile(r"^(?:S\s*(\d{1,2})\s*[·•|:\-–.]\s*)?Episodes?\s*(\d+)(?:\s*[-–&]\s*(\d+))?$", re.IGNORECASE)
+_COUNTDOWN = re.compile(r"^\d+\s*d\s+\d+\s*h\s+\d+\s*m\s+\d+\s*s$", re.IGNORECASE)
+_META_LINES = {"VIEW EPISODES", "NOTIFY ME", "NOTIFIED", "NEW", "UPCOMING", "WATCH NOW", "LIVE", "AIRING NOW"}
+_DAYWORDS = {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY", "EVERY DAY", "DAILY", "WEEKLY"}
+
+
+def parse_schedule_body(body: str) -> list:
+    """Naye layout ke body innerText se items (parse_card jaisa dict). Koi bhi entry na mile to []."""
+    lines = [l.strip() for l in (body or "").splitlines() if l.strip()]
+    start = 0
+    for i, l in enumerate(lines):
+        if re.match(r"^Showing\s+[A-Za-z]+", l):
+            start = i + 1
+            break
+    lines = lines[start:]
+    heads = [i for i, l in enumerate(lines) if _TIME_HDR.match(l)]
+    items, seen = [], set()
+    for k, h in enumerate(heads):
+        seg = lines[h + 1: heads[k + 1] if k + 1 < len(heads) else len(lines)]
+        mt = _TIME_HDR.match(lines[h])
+        t = _clean_time(f"{mt.group(1)} {mt.group(2)}")
+        ep_i = next((i for i, l in enumerate(seg) if _EP2.match(l)), None)
+        if ep_i is None:
+            continue
+        me = _EP2.match(seg[ep_i])
+        season = int(me.group(1)) if me.group(1) else None
+        ep, ep_end = int(me.group(2)), (int(me.group(3)) if me.group(3) else None)
+        langs, freq, title = [], "", ""
+        for l in seg[ep_i + 1:]:
+            u = l.upper()
+            toks = [x.strip().upper() for x in re.split(r"[·•|,/]", l) if x.strip()]
+            if toks and all(x in _LANGS for x in toks):
+                langs += [x for x in toks if x not in langs]
+            elif u in _DAYWORDS or re.fullmatch(r"EVERY\s+\w+", u):
+                freq = "Daily" if u in ("EVERY DAY", "DAILY") else l.strip().title()
+            elif u in _META_LINES or _COUNTDOWN.match(l):
+                continue
+            elif not title and not _TIME_HDR.match(l) and len(l) > 1:
+                title = l
+        if not title:                                       # title ep-line se pehle ho to
+            title = next((l for l in reversed(seg[:ep_i]) if l.upper() not in _META_LINES), "")
+        if not title:
+            continue
+        text = "\n".join(seg)
+        complete = bool(re.search(r"(?im)^\W*COMPLETED?\W*$", text)
+                        or re.search(r"complete\s+series|all\s+\d+\s+episodes?\s+(?:have\s+)?aired", text, re.IGNORECASE))
+        key = (title.lower(), season, ep, t)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"title": title, "season": season, "langs": langs, "freq": freq, "time": t,
+                      "per_release": 1, "cur": None, "total": None, "next": ep, "next_end": ep_end,
+                      "next_date": None, "next_time": t, "upcoming": False, "complete": complete,
+                      "raw": lines[h] + "\n" + text, "src": "A2"})
+    return items
+
+
+def parsed_from_scrape(data: dict) -> list:
+    """Scrape ke result se parsed items: pehle NAYA layout, na mile to purana card-wala tareeka."""
+    items = parse_schedule_body(data.get("body") or "")
+    if items:
+        return items
+    return [parse_card(c) for c in (data.get("cards") or [])]
+
+
 def _scrape_sync(day_idx):
     """Page render karo, day_idx (0=Mon) ka tab chuno, scroll karke saare cards load karo."""
     from .rti_downloader import SELENIUM_OK, _kill_driver_tree
@@ -208,7 +301,7 @@ def _scrape_sync(day_idx):
         deadline = _time.time() + 45
         while _time.time() < deadline:
             txt = driver.execute_script("return document.body ? document.body.innerText : ''") or ""
-            if re.search(r"per release", txt, re.IGNORECASE):
+            if re.search(r"per release", txt, re.IGNORECASE) or re.search(r"\d{1,2}:\d{2}\s*[AP]M\s*IST", txt):
                 break
             _time.sleep(1.5)
         clicked = False
@@ -227,6 +320,8 @@ def _scrape_sync(day_idx):
             m = re.search(r"(\d+)\s+Anime Scheduled", body)
             if m:
                 expected = int(m.group(1))
+            if not found and parse_schedule_body(body):          # naya layout: chhoti list, scroll ki zarurat nahi
+                break
             before = len(found)
             for c in cards_from_body(body):
                 found.setdefault(_card_key(c), c)
@@ -820,13 +915,16 @@ async def collect_items(day_idx: int, now: datetime):
     except Exception as e:
         LOGGER.error(f"[HindiSchedule] scrape failed: {e}")
         return None, "", f"Page load/scrape fail: {type(e).__name__}: {e}"
-    if not data["cards"]:
+    parsed = parsed_from_scrape(data)
+    if not parsed:
         return None, "", ("Page par koi anime card nahi mila (page badal gaya ya load nahi hua). "
                           "/hindi_schedule_debug se raw text bhejo.")
     if not data["clicked"]:
         LOGGER.warning(f"[HindiSchedule] day tab '{DAYS[day_idx]}' click nahi hua — page ka default view use hua")
-
-    parsed = [parse_card(c) for c in data["cards"]]
+    # galat din ka tab dikh raha ho to galat schedule post na ho
+    _m_day = re.search(r"Showing\s+([A-Za-z]+)", data.get("body") or "")
+    if _m_day and _m_day.group(1).lower() != DAY_FULL[day_idx].lower():
+        return None, "", f"Page par '{_m_day.group(1)}' ka schedule dikh raha hai, '{DAY_FULL[day_idx]}' ka chahiye tha (day tab click nahi hua)."
     items = filter_hindi(parsed)
     done_names = [p["title"] for p in parsed if p.get("complete")]
     report = ""
@@ -837,7 +935,10 @@ async def collect_items(day_idx: int, now: datetime):
         try:
             from . import schedule_crosscheck as _cx
             b = await asyncio.wait_for(job_ctl.run_in_thread(_cx.scrape_deadtoons_sync), 90)
-            items, rep = _cx.merge_items(parsed, items, b.get("items") or [], now.date(), _match_score)
+            _b_items = b.get("items") or []
+            # sirf-B wale titles anime hain ya nahi (non-anime series jaise 'Dark' na jaayein) — AniList se jaanch
+            _valid = await _cx.validate_anime_titles(_cx.b_only_titles(parsed, _b_items, _match_score))
+            items, rep = _cx.merge_items(parsed, items, _b_items, now.date(), _match_score, valid_b_only=_valid)
             if not b.get("ok") and b.get("error"):
                 LOGGER.warning(f"[HindiSchedule] deadtoons: {b['error']}")
             report += _cx.report_text(rep)
@@ -899,9 +1000,10 @@ async def post_schedule(client: Client, day_idx: int = None, manual: bool = Fals
             if not manual:
                 cfg["last_date"] = now.date().isoformat()
             # 3 ghante baad dobara check (sirf aaj ke din ki post ke liye)
-            if RECHECK_HOURS > 0 and day_idx == now.weekday():
-                cfg["recheck"] = {"date": now.date().isoformat(), "day_idx": day_idx, "tries": 0,
-                                  "due": (now + timedelta(hours=RECHECK_HOURS)).replace(tzinfo=None).isoformat(),
+            if RECHECK_OFFSETS and day_idx == now.weekday():
+                cfg["recheck"] = {"date": now.date().isoformat(), "day_idx": day_idx, "tries": 0, "stage": 0,
+                                  "posted": now.replace(tzinfo=None).isoformat(),
+                                  "due": (now + timedelta(hours=RECHECK_OFFSETS[0])).replace(tzinfo=None).isoformat(),
                                   "sig": items_sig(items, now), "channels": rec_channels}
             await _save(cfg)
             msg = f"{len(items)} Hindi anime ka {DAY_FULL[day_idx]} schedule {ok_n}/{len(chs)} channel mein post ho gaya."
@@ -910,7 +1012,8 @@ async def post_schedule(client: Client, day_idx: int = None, manual: bool = Fals
             if report:
                 msg += "\n\n" + report
             if cfg.get("recheck"):
-                msg += f"\n⏱ {RECHECK_HOURS:g} ghante baad dobara check hoga (kuch badla to post edit ho jayegi)."
+                msg += ("\n⏱ " + " aur ".join(f"{h:g}" for h in RECHECK_OFFSETS) +
+                        " ghante baad dobara check hoga (kuch badla to post edit ho jayegi).")
             return True, msg
         except Exception as e:
             LOGGER.error(f"[HindiSchedule] post failed: {e}")
@@ -1034,9 +1137,29 @@ async def maybe_recheck(client: Client):
                 await _save(cfg)
                 return
             new_sig = items_sig(items, now)
+            stage = int(rc.get("stage", 0))
+
+            def _next_stage():
+                """Agla recheck (agar offsets mein baaki hai) schedule karo, warna recheck khatam."""
+                if stage + 1 < len(RECHECK_OFFSETS) and rc.get("posted"):
+                    try:
+                        base = datetime.fromisoformat(rc["posted"]).replace(tzinfo=IST)
+                        nxt = base + timedelta(hours=RECHECK_OFFSETS[stage + 1])
+                        if nxt.date() == now.date():
+                            rc["stage"], rc["tries"] = stage + 1, 0
+                            rc["due"] = nxt.replace(tzinfo=None).isoformat()
+                            rc["sig"] = new_sig
+                            return True
+                    except Exception:
+                        pass
+                return False
+
             if new_sig == rc.get("sig"):
-                LOGGER.info("[HindiSchedule] recheck: koi badlav nahi")
-                cfg.pop("recheck", None)
+                LOGGER.info(f"[HindiSchedule] recheck #{stage + 1}: koi badlav nahi")
+                if _next_stage():
+                    cfg["recheck"] = rc
+                else:
+                    cfg.pop("recheck", None)
                 await _save(cfg)
                 return
             diff = _sig_diff(rc.get("sig") or [], new_sig)
@@ -1048,9 +1171,13 @@ async def maybe_recheck(client: Client):
                 except Exception as e:
                     LOGGER.error(f"[HindiSchedule] recheck edit {chid} fail: {e}")
                     fails.append(f"{chid}: {type(e).__name__}: {e}")
-            cfg.pop("recheck", None)
+            if _next_stage():
+                rc["channels"] = rc.get("channels") or {}
+                cfg["recheck"] = rc
+            else:
+                cfg.pop("recheck", None)
             await _save(cfg)
-            txt = f"✏️ Hindi schedule update hua ({RECHECK_HOURS:g}h recheck) — {ok_n} channel mein post edit:\n{diff}"
+            txt = f"✏️ Hindi schedule update hua (recheck #{stage + 1}) — {ok_n} channel mein post edit:\n{diff}"
             if report:
                 txt += "\n\n" + report
             if fails:
@@ -1243,10 +1370,11 @@ async def cmd_check(client: Client, message: Message):
         now = datetime.now(IST)
         day_idx = now.weekday()
         data = await job_ctl.run_in_thread(_scrape_sync, day_idx)
-        parsed = [parse_card(c) for c in data["cards"]]
+        parsed = parsed_from_scrape(data)
         a_items = filter_hindi(parsed)
         b = await job_ctl.run_in_thread(_cx.scrape_deadtoons_sync)
-        merged, rep = _cx.merge_items(parsed, a_items, b.get("items") or [], now.date(), _match_score)
+        _valid = await _cx.validate_anime_titles(_cx.b_only_titles(parsed, b.get("items") or [], _match_score))
+        merged, rep = _cx.merge_items(parsed, a_items, b.get("items") or [], now.date(), _match_score, valid_b_only=_valid)
         lines = [f"📅 {DAY_FULL[day_idx]} {now.date()}",
                  f"A hindianimeszone: {len(parsed)} card • Hindi non-complete: {len(a_items)} • complete: "
                  f"{sum(1 for p in parsed if p.get('complete'))}",
@@ -1282,6 +1410,9 @@ async def _send_debug(client: Client, chat_id: int):
              f"cards: {len(data['cards'])}  (page ke hisaab se scheduled: {data.get('expected')})", ""]
     for i, c in enumerate(data["cards"], 1):
         parts += [f"===== CARD {i} =====", c, f"--> parsed: { {k: v for k, v in parse_card(c).items() if k != 'raw'} }", ""]
+    _v2 = parse_schedule_body(data.get("body") or "")
+    parts += [f"===== NAYA LAYOUT PARSE: {len(_v2)} items ====="] + [
+        f"  • {i['title']} | S{i['season']}E{i['next']} | {i['time']} | {i['langs']} | {i['freq']} | complete={i['complete']}" for i in _v2] + [""]
     parts += ["===== RESOURCES (network) =====", *data["resources"][:80], "", "===== BODY TEXT =====", data["body"][:6000]]
     buf = io.BytesIO("\n".join(parts).encode("utf-8"))
     buf.name = "hindi_schedule_debug.txt"

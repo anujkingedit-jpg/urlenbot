@@ -1075,16 +1075,17 @@ def _argon_via_requests(watchmult_url: str):
             return hit
         soup = BeautifulSoup(r.content, "html.parser")
         nxt = []
-        for tag, attr in (("iframe", "src"), ("iframe", "data-src"), ("embed", "src"), ("a", "href")):
+        # SPEED: pehle yahan har <a> link ke 4 extra HTTP (8s timeout) chalte the. Ab sirf iframe/embed, max 2, 4s.
+        for tag, attr in (("iframe", "src"), ("iframe", "data-src"), ("embed", "src")):
             for el in soup.find_all(tag):
                 u = (el.get(attr) or "").strip()
-                if u and not u.lower().startswith(("javascript:", "mailto:", "#")):
+                if u and not u.lower().startswith(("javascript:", "mailto:", "#", "about:")):
                     u = _urljoin(watchmult_url, u)
-                    if u != watchmult_url and u not in nxt and not re.search(r"hubcloud|telegram|t\.me|facebook|twitter", u, re.I):
+                    if u != watchmult_url and u not in nxt:
                         nxt.append(u)
-        for u in nxt[:4]:
+        for u in nxt[:2]:
             try:
-                r2 = requests.get(u, headers={**HEADERS, "Referer": watchmult_url}, timeout=8)
+                r2 = requests.get(u, headers={**HEADERS, "Referer": watchmult_url}, timeout=4)
                 hit = _find_argon(r2.text) if r2.status_code == 200 else None
                 if hit:
                     return hit
@@ -1296,6 +1297,41 @@ async def _forward_to_channel_if_enabled(client, message: Message, uploaded_resu
         LOGGER.error(f"[RTI] _forward_to_channel_if_enabled error: {e}")
 
 
+# ── SPEED: agle episode ka Swift link, current episode download/upload hote waqt peeche se nikal lo ──
+# (WMQ -> Argon (sirf plain-HTTP, Chrome nahi) -> Swift). Mil gaya to agle episode ko link dhundhne mein
+# 10-30s nahi lagte; na mila to normal flow wahi purana (retry, Chrome, diagnose) chalega.
+_PREFETCH: dict = {}
+
+
+async def _swift_prefetch_job(page_url=None, episode_num=None, wmq_link=None):
+    try:
+        wmq = wmq_link
+        if not wmq:
+            wmq, _ = await job_ctl.run_in_thread(get_watchmult_link, page_url, episode_num)
+        if not wmq:
+            return None
+        argon = await job_ctl.run_in_thread(_argon_via_requests, wmq)
+        return argon_to_swift(argon) if argon else None
+    except Exception:
+        return None
+
+
+def _start_prefetch(key, **kw):
+    if key in _PREFETCH or len(_PREFETCH) > 12:
+        return
+    _PREFETCH[key] = asyncio.ensure_future(_swift_prefetch_job(**kw))
+
+
+async def _take_prefetch(key):
+    t = _PREFETCH.pop(key, None)
+    if t is None:
+        return None
+    try:
+        return await asyncio.wait_for(t, 40)
+    except Exception:
+        return None
+
+
 async def _process_episode(client, message, page_url, episode_num, total_episodes, status_msg):
     """
     Ek episode ke liye Swift URL nikalo aur download+upload karo.
@@ -1315,9 +1351,13 @@ async def _process_episode(client, message, page_url, episode_num, total_episode
     SWIFT_MAX_ATTEMPTS   = 5    # 5 baar try karo
     SWIFT_RETRY_INTERVAL = 60   # har attempt ke beech 60s wait
 
-    swift_url = None
+    swift_url = await _take_prefetch((page_url, episode_num))
+    if swift_url:
+        LOGGER.info(f"[RTI] {ep_label}: Swift link prefetch se mila (tez)")
 
     for attempt in range(1, SWIFT_MAX_ATTEMPTS + 1):
+        if swift_url:
+            break
         # Step 1: WatchMultQuality link
         try:
             await status_msg.edit(
@@ -1424,9 +1464,13 @@ async def _process_cached_item(client, message, item, status_msg, index, total, 
 
     SWIFT_MAX_ATTEMPTS = 5
     SWIFT_RETRY_INTERVAL = 60
-    swift_url = None
+    swift_url = await _take_prefetch(("wmq", wmq_link))
+    if swift_url:
+        LOGGER.info(f"[RTI] {ep_label}: Swift link prefetch se mila (tez)")
 
     for attempt in range(1, SWIFT_MAX_ATTEMPTS + 1):
+        if swift_url:
+            break
         try:
             await status_msg.edit(
                 f"🔍 **{ep_label}** (`{index}/{total}`)\n"
@@ -1612,6 +1656,10 @@ async def _download_items(client, status_msg, orig_message, sess: "RTISelector",
             job.header = f"📺 **{item['label']}** • `{i}/{total}`"
             job.reset_slots(keep=("stage",))
             await stage.edit(f"🔍 `{item['label']}` ka link nikal raha hoon...")
+            if i < len(idxs):                            # agle selected episode ka Swift link peeche nikalo
+                _nx = sess.items[idxs[i]]
+                if _nx.get("wmq_link"):
+                    _start_prefetch(("wmq", _nx["wmq_link"]), wmq_link=_nx["wmq_link"])
             result = await _process_cached_item(client, orig_message, item, stage, i, total, sess=sess)
             state["last"] = result
             if result != "ok":
@@ -1919,6 +1967,8 @@ async def rti_command(client: Client, message: Message):
         for i, ep_num in enumerate(episode_list, 1):
             job.header = f"📺 **Ep {ep_num}** • `{i}/{total_eps}`"
             job.reset_slots(keep=("stage",))
+            if i < len(episode_list):                    # agle episode ka link abhi se peeche nikalna shuru
+                _start_prefetch((page_url, episode_list[i]), page_url=page_url, episode_num=episode_list[i])
             result = await _process_episode(
                 client, message, page_url,
                 episode_num=ep_num,
